@@ -6,6 +6,7 @@ All power is W; positive grid power means import, negative means export.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, time
+import math
 from statistics import median
 
 
@@ -19,6 +20,52 @@ def _ceil_slot(now, minutes):
     return midnight + timedelta(minutes=int(-(-elapsed // minutes)) * minutes)
 
 
+HELPER_FIELDS = ("enabled", "duration_minutes", "estimated_average_power_w",
+                 "estimated_peak_power_w", "earliest_start", "latest_finish",
+                 "power_sensor_entity")
+
+
+def profile_helper_entities(profiles):
+    """Return configured Home Assistant helper IDs for change subscriptions."""
+    return {profile[field + "_entity"] for profile in profiles.values()
+            for field in HELPER_FIELDS if profile.get(field + "_entity")}
+
+
+def resolve_device_profiles(profiles, get_state):
+    """Apply optional HA helper values without mutating the YAML defaults."""
+    resolved = {}
+    for key, original in profiles.items():
+        profile = dict(original)
+        for field in HELPER_FIELDS:
+            entity = profile.get(field + "_entity")
+            if not entity:
+                continue
+            value = get_state(entity)
+            if field == "enabled":
+                # An unavailable demand helper must never create a daily plan.
+                profile[field] = value == "on"
+            elif field == "power_sensor_entity":
+                # The text helper contains the ID of a live power sensor.
+                profile[field] = value.strip() if isinstance(value, str) and value.strip().startswith("sensor.") else None
+            elif field in ("earliest_start", "latest_finish"):
+                try:
+                    profile[field] = _clock(value).strftime("%H:%M")
+                except (TypeError, ValueError):
+                    profile["enabled"] = False
+            else:
+                try:
+                    number = float(value)
+                    if not math.isfinite(number) or number <= 0:
+                        raise ValueError(value)
+                    if field == "duration_minutes" and int(number) <= 0:
+                        raise ValueError(value)
+                    profile[field] = int(number) if field == "duration_minutes" else number
+                except (TypeError, ValueError):
+                    profile["enabled"] = False
+        resolved[key] = profile
+    return resolved
+
+
 class SelfConsumptionPlanner:
     def __init__(self, config, memory):
         self.config = config
@@ -27,6 +74,64 @@ class SelfConsumptionPlanner:
         self.memory.setdefault("plans", {})
         # Reserved for later comparison of predicted and measured cycles.
         self.memory.setdefault("evaluations", [])
+        self.memory.setdefault("device_power_cycles", {})
+        self.memory.setdefault("device_power_active", {})
+
+    def observe_device_power(self, now, key, watts):
+        """Learn average and peak W from complete measured appliance cycles."""
+        active = self.memory["device_power_active"]
+        if watts is None or not math.isfinite(watts) or watts < 0 or watts > 30000:
+            active.pop(key, None)
+            return False
+        sample = active.get(key)
+        if sample is None:
+            if watts >= 10:
+                active[key] = {"start": now.isoformat(), "last": now.isoformat(),
+                               "last_w": watts, "energy_wh": 0.0, "peak_w": watts,
+                               "idle_since": None}
+                return True
+            return False
+        try:
+            last = datetime.fromisoformat(sample["last"])
+            start = datetime.fromisoformat(sample["start"])
+            gap = (now - last).total_seconds()
+        except (KeyError, TypeError, ValueError):
+            active.pop(key, None)
+            return False
+        if gap <= 0 or gap > 600 or (now - start).total_seconds() > 12 * 3600:
+            active.pop(key, None)
+            return False
+        sample["energy_wh"] += (float(sample["last_w"]) + watts) / 2 * gap / 3600
+        sample["last"] = now.isoformat()
+        sample["last_w"] = watts
+        sample["peak_w"] = max(float(sample["peak_w"]), watts)
+        if watts >= 10:
+            sample["idle_since"] = None
+        elif sample["idle_since"] is None:
+            sample["idle_since"] = now.isoformat()
+        elif (now - datetime.fromisoformat(sample["idle_since"])).total_seconds() >= 1200:
+            duration_h = (datetime.fromisoformat(sample["idle_since"]) - start).total_seconds() / 3600
+            energy_wh = float(sample["energy_wh"])
+            if duration_h >= 0.25 and energy_wh >= 50:
+                cycles = self.memory["device_power_cycles"].setdefault(key, [])
+                cycles.append({"average_w": round(energy_wh / duration_h),
+                               "peak_w": round(sample["peak_w"])})
+                del cycles[:-5]
+            active.pop(key, None)
+        return True
+
+    def learned_power_profiles(self, profiles):
+        """Use complete measured cycles, retaining manual values as fallback."""
+        result = {}
+        for key, original in profiles.items():
+            profile = dict(original)
+            if profile.get("power_sensor_entity"):
+                cycles = self.memory["device_power_cycles"].get(key, [])
+                if cycles:
+                    profile["estimated_average_power_w"] = median(x["average_w"] for x in cycles)
+                    profile["estimated_peak_power_w"] = max(x["peak_w"] for x in cycles)
+            result[key] = profile
+        return result
 
     def observe_load(self, now, pv_w, grid_w):
         """Keep bounded, robust quarter-hour household baseload observations."""

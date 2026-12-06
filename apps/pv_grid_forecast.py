@@ -116,8 +116,10 @@ class PVGridForecast(hass.Hass):
         self.planner = None
         if self.planner_enabled:
             # Keep the forecast app independently deployable when planning is off.
-            from pv_self_consumption import SelfConsumptionPlanner
+            from pv_self_consumption import SelfConsumptionPlanner, profile_helper_entities, resolve_device_profiles
             self.planner = SelfConsumptionPlanner(self.planner_config, self.learning.get("planner", {}))
+            self._profile_helper_entities = profile_helper_entities(self.planner_devices)
+            self._resolve_device_profiles = resolve_device_profiles
         self._planner_last_sample_slot = None
         self._planner_last_run = None
 
@@ -149,6 +151,8 @@ class PVGridForecast(hass.Hass):
             self.threshold_entity, self.pv_switch_entity,
             self.automatic_entity, self.manual_block_entity,
         ]
+        if self.planner:
+            watched.extend(self._profile_helper_entities)
         for entity in watched:
             self.listen_state(self._source_changed, entity, attribute="all")
 
@@ -157,6 +161,28 @@ class PVGridForecast(hass.Hass):
         self.run_in(self._initial_update, 5)
         if self.history_bootstrap_enabled:
             self.run_in(self._start_history_bootstrap, 20)
+        if self.planner:
+            self.run_every(self._sample_planner_device_power,
+                           datetime.now().astimezone() + timedelta(seconds=20), 60)
+
+    def _sample_planner_device_power(self, kwargs):
+        profiles = self._resolve_device_profiles(self.planner_devices, self.get_state)
+        changed = False
+        now = datetime.now().astimezone()
+        for key, profile in profiles.items():
+            entity = profile.get("power_sensor_entity")
+            if not entity:
+                continue
+            watts = self._float_state(entity, None)
+            state = self.get_state(entity, attribute="all") or {}
+            unit = state.get("attributes", {}).get("unit_of_measurement") if isinstance(state, dict) else None
+            if unit == "kW" and watts is not None:
+                watts *= 1000
+            elif unit != "W":
+                watts = None
+            changed = self.planner.observe_device_power(now, key, watts) or changed
+        if changed:
+            self._save_learning()
 
     def _initial_update(self, kwargs: Dict[str, Any]) -> None:
         self._calculate_and_publish()
@@ -165,7 +191,9 @@ class PVGridForecast(hass.Hass):
         self._calculate_and_publish()
 
     def _source_changed(self, entity: str, attribute: str, old: Any, new: Any, **kwargs: Any) -> None:
-        if self.planner and entity in {
+        if self.planner and entity in self._profile_helper_entities:
+            self._planner_last_run = None
+        elif self.planner and entity in {
             self.price_quarter_entity, self.solcast_today_entity,
             self.solcast_tomorrow_entity, self.automatic_entity,
             self.manual_block_entity, self.pv_switch_entity,
@@ -1565,10 +1593,14 @@ class PVGridForecast(hass.Hass):
             load = planner.get("load_samples", {})
             plans = planner.get("plans", {})
             evaluations = planner.get("evaluations", [])
+            cycles = planner.get("device_power_cycles", {})
+            active = planner.get("device_power_active", {})
             compact["planner"] = {
                 "load_samples": {str(k): list(v)[-32:] for k, v in load.items() if isinstance(v, list)} if isinstance(load, dict) else {},
                 "plans": {str(k): v for k, v in plans.items() if isinstance(v, dict)} if isinstance(plans, dict) else {},
                 "evaluations": evaluations[-90:] if isinstance(evaluations, list) else [],
+                "device_power_cycles": {str(k): v[-5:] for k, v in list(cycles.items())[:32] if isinstance(v, list)} if isinstance(cycles, dict) else {},
+                "device_power_active": {str(k): v for k, v in list(active.items())[:32] if isinstance(v, dict)} if isinstance(active, dict) else {},
             }
         return compact
 
@@ -2289,8 +2321,10 @@ class PVGridForecast(hass.Hass):
                                           "should_curtail": False})
                 cursor += timedelta(minutes=15)
         try:
+            profiles = self.planner.learned_power_profiles(
+                self._resolve_device_profiles(self.planner_devices, self.get_state))
             plan = self.planner.plan(
-                now, planner_slots, self.planner_devices, live_load, actual_pv, grid_w,
+                now, planner_slots, profiles, live_load, actual_pv, grid_w,
                 self._is_on(self.automatic_entity), self._is_on(self.manual_block_entity),
                 forecast_mape,
             )
@@ -2340,14 +2374,28 @@ class PVGridForecast(hass.Hass):
             }
             for field, value in fields.items():
                 self._planner_publish(prefix + field, value)
+        self._planner_clear_inactive(profiles)
         self._save_learning()
+
+    def _planner_clear_inactive(self, profiles):
+        fields = ("best_start", "best_end", "window_start", "window_end", "score",
+                  "expected_energy", "expected_pv_energy", "expected_grid_energy",
+                  "pv_share", "expected_cost", "grid_cost", "foregone_export",
+                  "savings", "extra_pv_vs_now", "confidence")
+        for key, profile in profiles.items():
+            if profile.get("enabled", False):
+                continue
+            for field in fields:
+                self._planner_publish(f"{key}_{field}", None)
+            self._planner_publish(f"{key}_status", "disabled")
+            self._planner_publish(f"{key}_reason", "Geen vraag of helperwaarde ongeldig")
 
     def _planner_clear_advice(self):
         for field in ("expected_pv", "expected_house_load", "expected_surplus", "forecast_horizon", "confidence"):
             self._planner_publish(field, None)
         self._planner_publish("schedule", "unknown", {"timeline": []})
         for key, profile in self.planner_devices.items():
-            if profile.get("enabled", False):
+            if profile.get("enabled", False) or profile.get("enabled_entity"):
                 for field in ("best_start", "best_end", "window_start", "window_end", "score",
                               "expected_energy", "expected_pv_energy", "expected_grid_energy",
                               "pv_share", "expected_cost", "grid_cost", "foregone_export", "savings", "extra_pv_vs_now", "confidence"):
@@ -2357,7 +2405,9 @@ class PVGridForecast(hass.Hass):
 
     def _planner_publish(self, key, state, attributes=None):
         base = str(self.args.get("planner_mqtt_base_topic", "pv/self_consumption_planner")).strip("/")
-        self._mqtt_publish(f"{base}/{key}/state", "unknown" if state is None else str(state), True)
+        # MQTT numeric and timestamp sensors use the literal None to clear a
+        # stale state. Publishing "unknown" raises Home Assistant MQTT errors.
+        self._mqtt_publish(f"{base}/{key}/state", "None" if state is None else str(state), True)
         self._mqtt_publish(f"{base}/{key}/attributes", json.dumps(attributes or {}, ensure_ascii=False), True)
 
     def _publish_planner_discovery(self):
@@ -2380,7 +2430,7 @@ class PVGridForecast(hass.Hass):
         units = {"expected_energy": "kWh", "expected_pv_energy": "kWh", "expected_grid_energy": "kWh",
                  "pv_share": "%", "expected_cost": "EUR", "grid_cost": "EUR", "foregone_export": "EUR", "savings": "EUR", "extra_pv_vs_now": "kWh"}
         for key, profile in self.planner_devices.items():
-            if not profile.get("enabled", False):
+            if not profile.get("enabled", False) and not profile.get("enabled_entity"):
                 continue
             name = profile.get("name", key)
             sensors.update({f"{key}_{field}": (f"{name} {label}", units.get(field)) for field, label in labels.items()})
@@ -2438,10 +2488,10 @@ class PVGridForecast(hass.Hass):
             "netto_vermogen":{"name":"Netto vermogen","unit_of_measurement":"kW","device_class":"power","state_class":"measurement","icon":"mdi:transmission-tower-import"},
             "pv_effectieve_terugleverprijs":{"name":"PV effectieve terugleverprijs","unit_of_measurement":"EUR/kWh","state_class":"measurement","icon":"mdi:cash-sync"},
             "pv_waarde_vandaag":{"name":"PV waarde vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:cash-multiple"},
-            "pv_eigen_verbruik_besparing_vandaag":{"name":"PV eigen verbruik besparing vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total_increasing","icon":"mdi:home-lightning-bolt-outline"},
+            "pv_eigen_verbruik_besparing_vandaag":{"name":"PV eigen verbruik besparing vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:home-lightning-bolt-outline"},
             "pv_terugleveropbrengst_vandaag":{"name":"PV terugleveropbrengst vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:transmission-tower-export"},
-            "pv_afschakeling_besparing_vandaag":{"name":"PV afschakeling besparing vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total_increasing","icon":"mdi:cash-plus"},
-            "pv_afschakeling_kosten_vandaag":{"name":"PV afschakeling kosten vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total_increasing","icon":"mdi:cash-minus"},
+            "pv_afschakeling_besparing_vandaag":{"name":"PV afschakeling besparing vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:cash-plus"},
+            "pv_afschakeling_kosten_vandaag":{"name":"PV afschakeling kosten vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:cash-minus"},
             "pv_afschakeling_netto_vandaag":{"name":"PV afschakeling netto vandaag","unit_of_measurement":"EUR","device_class":"monetary","state_class":"total","icon":"mdi:scale-balance"},
         }
         binaries={

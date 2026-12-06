@@ -11,9 +11,17 @@ voor MQTT Discovery-entiteiten als een naam al bezet is.
 
 | View | Bestand | Vereiste app / bron | Extra kaarten |
 |---|---|---|---|
-| PV Grid Forecast | [`pv_grid_forecast_view.yaml`](pv_grid_forecast_view.yaml) | PV Grid Forecast, MQTT-integratie en de bronentiteiten uit [`apps.yaml`](../examples/appdaemon_apps.yaml.example) | Mushroom, Layout Card, ApexCharts Card, Fold Entity Row, card-mod |
+| PV Grid Forecast | [`pv_grid_forecast_view.yaml`](pv_grid_forecast_view.yaml) | PV Grid Forecast, MQTT-integratie en de bronentiteiten uit [`apps.yaml.example`](../examples/apps.yaml.example) | Mushroom, Layout Card, ApexCharts Card, Fold Entity Row, card-mod |
 | PV-overzicht | [`pv_overview_view.yaml`](pv_overview_view.yaml) | Eigen PV-, P1-, prijs- en Shelly-entiteiten; de blueprint is alleen nodig voor automatisch schakelen | Mushroom, Solar Forecast Card, Restriction Card, card-mod |
 | Phase Guard | [`phase_guard_view.yaml`](phase_guard_view.yaml) | Phase Peak Guard, MQTT-integratie en drie fasebronnen | Geen extra kaarten |
+| Apparaten plannen | [`planner_devices_view.yaml`](planner_devices_view.yaml) | Planner, MQTT-integratie en de helpers uit [`planner_helpers.yaml.example`](../examples/planner_helpers.yaml.example) | Geen extra kaarten |
+
+Voor **Apparaten plannen** moeten drie delen overeenkomen: de helpers in Home
+Assistant, de `*_entity`-verwijzingen per apparaat in AppDaemon `apps.yaml` en
+de planner-Python-bestanden uit deze repo. Alleen de view en helpers plaatsen
+maakt nog geen koppeling. De kaarten voor wasmachine en droger verwachten ook
+een eigen `planner_devices`-profiel; zonder dat profiel ontbreken hun
+MQTT-adviessensoren. Zie de [installatiestappen in de leidende bundel](https://github.com/dkwolf1/pv-energy-suite#optie-b--helpers-en-dashboard).
 
 De extra kaarten zijn frontend-uitbreidingen. Als die niet geïnstalleerd zijn,
 toont Home Assistant voor de betreffende kaart een fout. De kaart
@@ -56,8 +64,9 @@ De waarden `inverter_max_kw: 5.0` en `solar_max_kwp: 6.0` in de Solar
 Forecast Card zijn voorbeeldwaarden: pas ze aan je eigen installatie aan.
 Voor de **blueprint zelf** zijn daarnaast een prijsdrempel
 (`input_number`), laatste schakelmoment (`input_datetime`) en minimale
-inschakeltijd (`input_number`) nodig. Zie de [blueprint-invoer](../README.md#benodigde-helpersentities)
-en het [helpervoorbeeld](../examples/helpers.yaml).
+inschakeltijd (`input_number`) nodig. De blueprint staat in
+[`blueprints/automation/`](../blueprints/automation/); maak de vereiste
+helpers in Home Assistant aan.
 
 ## 3. Phase Guard: wat moet je zelf hebben?
 
@@ -66,7 +75,7 @@ Alle `sensor.phase_guard_*` en `binary_sensor.phase_guard_*` in deze view zijn
 Vul in de AppDaemon-configuratie drie fasebronnen in: bij voorkeur stroom in A,
 of de gedocumenteerde vermogensfallback. De voorbeeldnamen
 `sensor.REPLACE_ME_L1_CURRENT` enzovoort in
-[`appdaemon_apps.yaml.example`](../examples/appdaemon_apps.yaml.example) zijn
+[`apps.yaml.example`](../examples/apps.yaml.example) zijn
 niet echte entiteiten. Zie ook de [Phase Guard-documentatie](https://github.com/dkwolf1/phase-peak-guard#welke-entiteiten-moet-ik-invullen).
 
 ## Controle vóór gebruik

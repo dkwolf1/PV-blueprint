@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 
 import appdaemon.plugins.hass.hassapi as hass
 
-from pv_self_consumption import SelfConsumptionPlanner
+from pv_self_consumption import SelfConsumptionPlanner, profile_helper_entities, resolve_device_profiles
 
 
 class PVSelfConsumption(hass.Hass):
@@ -45,18 +45,40 @@ class PVSelfConsumption(hass.Hass):
         self.discovery_prefix = str(self.args.get("mqtt_discovery_prefix", "homeassistant")).strip("/")
         self.device_id = str(self.args.get("planner_mqtt_device_id", "pv_self_consumption_planner"))
         self.profiles = self.args.get("planner_devices", {}) or {}
+        self.profile_helper_entities = profile_helper_entities(self.profiles)
         self.planner = SelfConsumptionPlanner(self.args, self._load_memory())
         self._last_sample_slot = None
         self._recalc_handle = None
         self._publish_discovery()
         for entity in (self.price_entity, *self.solcast_entities, self.pv_entity,
                        self.import_entity, self.export_entity, self.threshold_entity,
-                       self.automatic_entity, self.manual_entity):
+                       self.automatic_entity, self.manual_entity, *self.profile_helper_entities):
             if entity:
                 self.listen_state(self._changed, entity, attribute="all")
         self.run_every(self._update, datetime.now().astimezone() + timedelta(seconds=10),
                        max(1, int(self.args.get("recalculate_interval_minutes", 15))) * 60)
         self.run_in(self._update, 5)
+        self.run_every(self._sample_device_power,
+                       datetime.now().astimezone() + timedelta(seconds=20), 60)
+
+    def _sample_device_power(self, kwargs):
+        profiles = resolve_device_profiles(self.profiles, self.get_state)
+        changed = False
+        now = datetime.now().astimezone()
+        for key, profile in profiles.items():
+            entity = profile.get("power_sensor_entity")
+            if not entity:
+                continue
+            watts = self._state_number(entity)
+            state = self._attributes(entity)
+            unit = state.get("attributes", {}).get("unit_of_measurement") if isinstance(state, dict) else None
+            if unit == "kW" and watts is not None:
+                watts *= 1000
+            elif unit != "W":
+                watts = None
+            changed = self.planner.observe_device_power(now, key, watts) or changed
+        if changed:
+            self._save_memory()
 
     @staticmethod
     def _datetime(value):
@@ -150,8 +172,10 @@ class PVSelfConsumption(hass.Hass):
             self._last_sample_slot = sample_slot
             self._save_memory()
         try:
+            profiles = self.planner.learned_power_profiles(
+                resolve_device_profiles(self.profiles, self.get_state))
             plan = self.planner.plan(
-                now, self._slots(now), self.profiles, live_load, pv, grid_w,
+                now, self._slots(now), profiles, live_load, pv, grid_w,
                 self.get_state(self.automatic_entity) == "on",
                 self.get_state(self.manual_entity) == "on",
             )
@@ -181,14 +205,24 @@ class PVSelfConsumption(hass.Hass):
                 if isinstance(value, datetime):
                     value = value.isoformat()
                 self._publish(f"{device}_{field}", value)
+        self._clear_inactive(profiles)
         self._save_memory()
+
+    def _clear_inactive(self, profiles):
+        for device, profile in profiles.items():
+            if profile.get("enabled", False):
+                continue
+            for field in self.DEVICE_FIELDS:
+                self._publish(f"{device}_{field}", None)
+            self._publish(f"{device}_status", "disabled")
+            self._publish(f"{device}_reason", "Geen vraag of helperwaarde ongeldig")
 
     def _clear_advice(self):
         for field in ("expected_pv", "expected_house_load", "expected_surplus", "forecast_horizon", "confidence"):
             self._publish(field, None)
         self._publish("schedule", "unknown", {"timeline": []})
         for device, profile in self.profiles.items():
-            if profile.get("enabled", False):
+            if profile.get("enabled", False) or profile.get("enabled_entity"):
                 for field in self.DEVICE_FIELDS:
                     self._publish(f"{device}_{field}", None)
                 self._publish(f"{device}_status", "insufficient_data")
@@ -200,7 +234,7 @@ class PVSelfConsumption(hass.Hass):
         fields = ["status", "reason", "expected_pv", "expected_house_load", "expected_surplus",
                   "forecast_horizon", "confidence", "last_update", "schedule"]
         for key, profile in self.profiles.items():
-            if profile.get("enabled", False):
+            if profile.get("enabled", False) or profile.get("enabled_entity"):
                 fields += [f"{key}_{field}" for field in self.DEVICE_FIELDS]
         for key in fields:
             payload = {"name": key.replace("_", " ").title(), "unique_id": f"{self.device_id}_{key}",
@@ -223,7 +257,7 @@ class PVSelfConsumption(hass.Hass):
         self._mqtt(f"{self.base_topic}/availability", "online")
 
     def _publish(self, key, value, attributes=None):
-        self._mqtt(f"{self.base_topic}/{key}/state", "unknown" if value is None else str(value))
+        self._mqtt(f"{self.base_topic}/{key}/state", "None" if value is None else str(value))
         self._mqtt(f"{self.base_topic}/{key}/attributes", json.dumps(attributes or {}, ensure_ascii=False))
 
     def _mqtt(self, topic, payload):

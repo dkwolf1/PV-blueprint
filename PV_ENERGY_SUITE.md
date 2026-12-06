@@ -1,8 +1,13 @@
 # PV Energy Suite
 
+De leidende versie van het complete pakket staat in
+[pv-energy-suite](https://github.com/dkwolf1/pv-energy-suite). De AppDaemon-code
+en dashboardvoorbeelden hier zijn een eenmalig bijgewerkte kopie; gebruik voor
+nieuwe functies en installatie-instructies voortaan de bundel.
+
 Een samenhangend pakket van vier onafhankelijke Home Assistant-onderdelen:
 
-De drie voorbeeldviews staan in [`dashboards/`](dashboards/). Hun
+De vier voorbeeldviews staan in [`dashboards/`](dashboards/). Hun
 [`README`](dashboards/README.md) onderscheidt MQTT-uitvoer, vereiste eigen
 entiteiten en waarden die je moet vervangen.
 
@@ -49,7 +54,7 @@ integraties kunnen andere entity-ID's toekennen.
 | Phase Guard | Drie fase-stroomsensoren (A), of per fase een gedocumenteerde vermogensfallback | Nee: vul `current_l1/l2/l3` of de fallback in. |
 | MQTT-dashboarduitvoer | `sensor.pv_*`, `sensor.pv_planner_*`, `sensor.phase_guard_*` en de bijbehorende binary sensors | **Ja**, via MQTT Discovery wanneer de betreffende app en MQTT-integratie actief zijn. Maak ze niet als helpers aan. |
 
-De drie [dashboardviews](dashboards/README.md) hebben een aparte checklist
+De vier [dashboardviews](dashboards/README.md) hebben een aparte checklist
 voor alle extra entiteiten en frontend-kaarten.
 
 ## Gedeelde contracten

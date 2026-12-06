@@ -1,5 +1,9 @@
 # PV-blueprint – negatieve stroomprijs regeling
 
+Deze repository blijft zelfstandig bruikbaar voor PV-schakeling. De leidende
+bron voor de complete combinatie met Forecast, verbruiksplanner en Phase Guard
+is [PV Energy Suite](https://github.com/dkwolf1/pv-energy-suite).
+
 Een Home Assistant automation blueprint voor het automatisch afschakelen en
 herinschakelen van zonnepanelen op basis van de actuele elektriciteitsprijs.
 
@@ -30,7 +34,7 @@ Home Assistant kan blueprints rechtstreeks vanaf GitHub importeren.
 
 ## Dashboardvoorbeelden
 
-De drie aangeleverde views staan in [`dashboards/`](dashboards/). Lees eerst de
+De vier aangeleverde views staan in [`dashboards/`](dashboards/). Lees eerst de
 [`dashboards/README.md`](dashboards/README.md): daarin staat per view welke
 entiteiten de apps via MQTT aanmaken, welke bronentiteiten je zelf nodig hebt,
 welke IDs je vervangt en welke extra kaarten vereist zijn. De publieke versies
@@ -72,7 +76,7 @@ De blueprint verwacht:
 | Prijsdrempel | `input_number.pv_negatieve_prijs_drempel` |
 | Laatste schakelmoment | `input_datetime.pv_laatst_geschakeld` |
 | Minimale inschakeltijd | `input_number.pv_minimale_schakeltijd_minuten` |
-| Temperatuursensor | `sensor.shellypro1_a4f00fcb3cd0_temperatuur` |
+| Temperatuursensor | `sensor.REPLACE_ME_SWITCH_TEMPERATURE` |
 | Temperatuurgrens | `55 °C` |
 | Notify 1 | `notify.mobile_app` |
 | Notify 2 | `notify.mobile_app` |
